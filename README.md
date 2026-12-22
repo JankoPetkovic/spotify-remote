@@ -21,6 +21,8 @@ ESP32  <-- MQTT -->  Mosquitto  <-->  Python server (app.py)  -->  Spotify API  
 ESP32-S3-Zero, ST7789 240x320 SPI displej (GMT020-02-7P), KY-040 enkoder, 4 tastera,
 RC522 RFID. Raspored pinova je u [CLAUDE.md](CLAUDE.md).
 
+![Sema povezivanja](sema_povezivanje/sema-spotify-daljinski-v1.1.svg)
+
 ## Pokretanje
 
 Potrebni su Spotify Premium, PlatformIO, Python 3, Node.js, Mosquitto i librespot.
