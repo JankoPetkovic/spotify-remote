@@ -1,0 +1,11 @@
+.pio/
+.vscode/
+
+include/config.h
+docker/.env
+docker/data/
+docker/mosquitto/passwd
+
+.claude/
+pc-bridge/playlists.json
+pc-bridge/cards.json

@@ -1,0 +1,11 @@
+config.ini
+.cache
+__pycache__/
+*.pyc
+.venv/
+venv/
+dashboard/node_modules/
+dashboard/dist/
+stats.db
+stats.db-wal
+stats.db-shm

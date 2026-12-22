@@ -1,0 +1,49 @@
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "5m"
+    max-file: "2"
+
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2
+    restart: unless-stopped
+    logging: *default-logging
+    ports:
+      - "1883:1883"
+    volumes:
+      - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - ./mosquitto/passwd:/mosquitto/config/passwd:ro
+      - mosquitto-data:/mosquitto/data
+
+  bridge:
+    build:
+      context: ..
+      dockerfile: docker/bridge/Dockerfile
+    restart: unless-stopped
+    logging: *default-logging
+    depends_on:
+      - mosquitto
+    volumes:
+      - ../pc-bridge:/app
+    ports:
+      - "8080:8080"
+      - "8765:8765"
+
+  librespot:
+    build:
+      context: ./librespot
+    restart: unless-stopped
+    logging: *default-logging
+    network_mode: host
+    devices:
+      - /dev/snd:/dev/snd
+    environment:
+      MQTT_HOST: "127.0.0.1"
+      MQTT_USER: "janko"
+      MQTT_PASS: "${MQTT_PASS:?upisi MQTT_PASS u docker/.env}"
+    volumes:
+      - ./data/librespot-cache:/cache
+
+volumes:
+  mosquitto-data:

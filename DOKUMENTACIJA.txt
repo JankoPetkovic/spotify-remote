@@ -1,0 +1,577 @@
+===============================================================================
+ SPOTIFY DALJINSKI - ESP32-S3 REMOTE ZA LIBRESPOT NA PC-U
+ Detaljna dokumentacija funkcionalnosti, implementacije i dizajnerskih odluka
+ Verzija: v1.1 (jul 2026.)
+===============================================================================
+
+Hardver: ESP32-S3-Zero (Waveshare), ST7789 240x320 displej (GMT020-02-7P),
+         KY-040 enkoder, 4 tactile tastera (PREV/PLAY/NEXT/MENU),
+         RFID citac RC522 (deljeni SPI), WS2812 LED (ugradjena)
+PC deo:  Windows, Mosquitto MQTT broker, Python server (app.py: FastAPI +
+         MQTT + poll u jednom procesu), librespot, React dashboard,
+         SQLite statistika
+
+
+-------------------------------------------------------------------------------
+1. ARHITEKTURA - ZASTO OVAKO?
+-------------------------------------------------------------------------------
+
+  ESP32 (dugmad/enkoder/displej/RFID)
+      |
+      |  MQTT (WiFi)
+      v
+  Mosquitto broker (PC, port 1883)
+      |
+      v
+  Python server (app.py: FastAPI + MQTT + poll petlja, jedan proces)
+      |                \
+      |                 +-- React dashboard (build servira FastAPI, :8080)
+      |                 +-- SQLite statistika (stats.py, stats.db)
+      |  Spotify Web API (HTTPS)
+      v
+  Spotify -> librespot (playback na PC-u, uredjaj "Janko-PCPlayer")
+
+Kljucna odluka: ESP32 je CIST DALJINSKI. Zvuk nikad ne prolazi kroz njega,
+niti ESP32 prica direktno sa Spotify API-jem. Razlozi:
+
+- Spotify OAuth tok (refresh tokeni, TLS, JSON parsiranje) je tezak i
+  nezgodan za mikrokontroler; na PC-u u Python-u je trivijalan (spotipy).
+- ESP32 ostaje jednostavan i robustan: salje kratke tekstualne komande
+  i prikazuje stanje koje mu neko drugi servira vec sazvakano.
+- Sav "tezak" posao (auth, JPEG dekodiranje, skaliranje slike, audio,
+  statistika, web UI) radi PC koji za to ima visestruko vise snage.
+
+Od v1.1 je servis na PC strani app.py: FastAPI (REST + dashboard), MQTT
+klijent i poll petlja zive u ISTOM procesu. bridge.py vise NIJE servis nego
+modul (klasa SpotifyController + cover pipeline) koji app.py uvozi.
+Ne pokretati oba! Razlog spajanja: dashboard i MQTT logika dele isto stanje
+(tekuca pesma, learn mode, plejliste) - dva procesa bi zahtevala IPC.
+
+Zasto MQTT a ne direktan HTTP izmedju ESP32 i PC-a?
+
+- MQTT ima ugradjen publish/subscribe: ESP32 se pretplati na teme i stanje
+  mu samo stize, ne mora da anketira (poll) PC.
+- RETAINED poruke: broker pamti poslednju poruku po temi, pa ESP32 odmah po
+  povezivanju dobije kompletno trenutno stanje (pesma, volume, cover, status
+  PC-a, spisak plejlisti) bez ikakvog mehanizma "daj mi trenutno stanje".
+- LWT (Last Will and Testament): ako ESP32 padne ili izgubi vezu, broker
+  automatski objavi "offline" umesto njega - PC uvek zna da li je daljinski
+  ziv, bez heartbeat logike.
+- Poruke su malene (nekoliko bajtova do par KB) i MQTT je za to idealan.
+
+Jedini izuzetak od MQTT-a je cover art (vidi tacku 6): slika od 115200 B
+se NE salje kroz MQTT nego kroz jedan obican HTTP GET, jer PubSubClient
+(MQTT biblioteka na ESP32) ima 16-bitni bafer (max ~64 KB) i slanje velikih
+binarnih blobova kroz broker je nepotrebno opterecenje.
+
+
+-------------------------------------------------------------------------------
+2. MQTT PROTOKOL (TEME I FORMATI)
+-------------------------------------------------------------------------------
+
+v1 teme:
+
+spotify/command        ESP32 -> PC     komande, plain text:
+                                       "playpause", "next", "prev", "mute",
+                                       "volume:+2" / "volume:-10" (delta u %)
+
+spotify/remote/status  ESP32 -> svima  "online"/"offline", retained + LWT
+
+spotify/pc/status      PC -> ESP32     "waiting"/"ready", retained.
+                                       "waiting" = librespot posle boot-a jos
+                                       nema zvucnik, muzika se ne bi cula.
+                                       Ovo objavljuje librespot-wrapper.ps1.
+
+spotify/nowplaying     PC -> ESP32     retained, 4 linije razdvojene sa \n:
+                                       naslov \n izvodjac \n volume \n
+                                       playing|paused
+
+spotify/cover          PC -> ESP32     retained, verzija cover slike
+                                       (Spotify track id) ili "none"
+
+v1.1 teme (plejliste, lista pesama, RFID):
+
+spotify/playlists      PC -> ESP32     retained JSON: [{"n":ime,"u":uri},...]
+                                       Redosled = redosled u meniju.
+
+spotify/cmd/playlist   ESP32 -> PC     Spotify URI plejliste za pustanje
+                                       (izbor iz menija na uredjaju)
+
+spotify/cmd/tracks     ESP32 -> PC     "<uri>|<offset>" - zahtev za stranu
+                                       liste pesama (8 po strani)
+
+spotify/tracks         PC -> ESP32     JSON {"u":uri,"o":offset,"t":ukupno,
+                                       "i":[imena]} - jedna strana liste
+
+spotify/cmd/track      ESP32 -> PC     "<uri>|<index>" - pusti pesmu br.
+                                       index iz konteksta plejliste
+
+spotify/card/learn     PC -> ESP32     "1"/"0" - learn mode za kartice
+
+spotify/card/scanned   ESP32 -> PC     UID kartice, uppercase hex bez
+                                       separatora
+
+spotify/card/result    PC -> ESP32     "ok"/"unknown" - LED/toast feedback
+
+Zasto 4 linije u jednoj nowplaying poruci umesto 4 zasebne teme? Atomicnost:
+naslov, izvodjac, volume i stanje stizu uvek zajedno i medjusobno
+konzistentni. Sa 4 teme bi displej na tren mogao da pokaze novu pesmu sa
+starim izvodjacem.
+
+Zasto se lista pesama salje PO STRANAMA od 8, a ne cela? Plejlista moze
+imati stotine pesama - ceo JSON bi razneo MQTT bafer na ESP32. Strana od 8
+imena (skracenih na 48 znakova, ASCII fold) staje komotno u 4 KB bafer, a
+korisnik ionako vidi 8 redova na ekranu. ESP32 trazi novu stranu tek kad
+kurzor izadje iz tekuce - klasican lazy paging.
+
+
+-------------------------------------------------------------------------------
+3. FIRMWARE - ULAZI (TASTERI I ENKODER)
+-------------------------------------------------------------------------------
+
+Tasteri (GPIO 4/5/6 PREV/PLAY/NEXT, GPIO 7 MENU, enkoderov taster GPIO 3):
+- Biblioteka OneButton, interni pull-up, aktivno-nisko (taster na GND,
+  bez spoljnih otpornika).
+- setClickMs(120) za PREV/PLAY/NEXT i enkoderov taster: dvoklik se na njima
+  ne koristi, pa je prozor skracen da reaguju trenutno.
+- MENU ima setClickMs(250) jer koristi i DVOKLIK: klik otvara/zatvara meni
+  plejlisti, dvoklik u meniju otvara listu pesama oznacene plejliste.
+- Klik na osovinu enkodera je KONTEKSTAN: u listi pesama potvrdjuje pesmu,
+  u meniju potvrdjuje plejlistu, van menija je MUTE.
+
+Enkoder (KY-040 na GPIO 1/2):
+- Biblioteka ESP32Encoder sa attachFullQuad: koristi HARDVERSKI PCNT
+  (pulse counter) modul ESP32-a. Brojanje radi u pozadini bez prekida i
+  bez propustanja koraka cak i kad je CPU zauzet (npr. dok crta displej).
+- ENC_COUNTS_PER_DETENT = 4: standardni EC11/KY-040 daje 4 elektricna
+  impulsa po jednom fizickom "klik" koraku; delimo da dobijemo korake.
+- Smer je obrnut u softveru (minus pri racunanju koraka) tako da
+  okretanje u smeru kazaljke pojacava - to je bila korisnicka zelja i
+  jeftinije je obrnuti u kodu nego prelemiti A/B pinove.
+- I enkoder je kontekstan: u meniju/listi pomera kurzor, van menija menja
+  volume.
+
+Volume debounce (isti princip kao debounce pretrage u web programiranju):
+- Svaki korak enkodera ODMAH pomera prikaz na displeju (optimisticki
+  update) - osecaj je trenutan, bez ikakvog kasnjenja.
+- Ali MQTT komanda se salje tek kad prodje 200 ms bez novog koraka
+  (VOLUME_DEBOUNCE_MS). Tako se okret od npr. 6 koraka posalje kao jedna
+  komanda "volume:-12" umesto sest malih - Spotify onda skoci jednom,
+  glatko, umesto stepenasto.
+- Zastita od "vecitog cutanja": ako korisnik neprekidno vrti, komanda se
+  ipak salje najkasnije na 600 ms (VOLUME_MAX_WAIT_MS) - ekvivalent
+  maxWait opcije kod lodash debounce-a.
+- Korak je 2% po detentu (VOLUME_STEP_PERCENT).
+- Kada kasnije stigne nowplaying poruka sa stvarnim volume-om, displej se
+  uskladi sa istinom - optimisticki prikaz je samo privremena procena.
+
+Mute (klik na osovinu, van menija):
+- Toggle na PC strani: server zapamti volume pre mute-a i vrati ga na
+  unmute. Drzi se na PC-u a ne na ESP32 jer PC jedini zna stvarni volume
+  (neko je mogao da ga menja i sa telefona).
+- Optimisticki prikaz: ESP32 na klik ODMAH prikaze mute ikonu (precrtan
+  zvucnik umesto procenta), ne cekajuci potvrdu - vidi tacku 13.3 zasto
+  je to bilo neophodno.
+
+
+-------------------------------------------------------------------------------
+4. FIRMWARE - DISPLEJ
+-------------------------------------------------------------------------------
+
+Biblioteka: TFT_eSPI. Kompletna konfiguracija (driver, pinovi, brzina,
+inverzija, redosled boja) ide kroz build_flags u platformio.ini, NE kroz
+User_Setup.h u biblioteci - da konfiguracija zivi u projektu i prezivi
+update biblioteke ili prenos na drugu masinu.
+
+Raspored ekrana (portret 240x320):
+  y   0-239   cover art 240x240 (ceo gornji deo)
+  y 242-269   naslov pesme (font 4, belo, centrirano)
+  y 270-289   izvodjac (font 2, sivo, centrirano)
+  y 292-319   volume bar + procenat + ikona stanja
+              (pri mute-u umesto procenta: precrtan zvucnik)
+
+Meni plejlisti i lista pesama crtaju se PREKO cele povrsine kao poseban
+rezim: naslov gore, do 8 stavki, oznacena stavka invertovana (zelena
+pozadina). Po zatvaranju menija cover se vraca iz PSRAM bafera - slika se
+ne skida ponovo sa mreze.
+
+Iscrtavanje PO ZONAMA: updateDisplay() poredi trenutno stanje sa poslednje
+nacrtanim (naslov, izvodjac, volume, playing, konekcija) i precrtava SAMO
+zone koje su se promenile. Razlozi:
+- Bez treperenja: ekran se nikad ne brise ceo.
+- Brzina: precrtavanje celog ekrana preko SPI traje desetine ms; ovako se
+  u tipicnom prolazu kroz loop() ne crta nista.
+
+Statusna traka je BANER PREKO VRHA COVERA, a ne stalna zona:
+- crvena  "WiFi: povezivanje..."  - nema mreze
+- ljubicasta "MQTT: povezivanje..." - kacenje na broker
+- narandzasta "PC: ceka zvucnik"  - librespot jos nema audio izlaz
+- kad je sve OK banera NEMA - vidi se cela slika.
+Isti baner sluzi i za kratke "toast" poruke (npr. rezultat skeniranja
+kartice: "Kartica OK" / "Nepoznata kartica").
+Kad se veza vrati, baner se "skida" ponovnim iscrtavanjem covera iz PSRAM
+bafera.
+
+Ikona stanja (dole desno) pokazuje AKCIJU, po konvenciji svih plejera:
+dok muzika svira prikazuje se znak pauze, dok je pauzirano zeleni play.
+
+Skracivanje teksta: fitText() meri sirinu stringa i secka ga uz dodatak
+"..." dok ne stane u 232 px - dugacki naslovi ne izlaze van ekrana.
+
+Hardverske specificnosti GMT020-02-7P panela (tesko naucene lekcije):
+- TFT_INVERSION_ON: panel zahteva inverziju, inace su boje negativ.
+- TFT_RGB_ORDER=TFT_BGR: panel je interno BGR. Bez ovoga su crvena i
+  plava zamenjene - podmuklo, jer se na UI bojama (zelena, siva,
+  ljubicasta - simetricne po R/B) uopste ne vidi, a na fotografiji
+  covera se vidi odmah (braon stena izgleda plavo).
+- USE_FSPI_PORT: OBAVEZNO na ESP32-S3. Bez toga TFT_eSPI interno izabere
+  SPI port 0 pa registarske adrese ispadnu NULL i tft.init() rusi ceo
+  firmware (StoreProhibited panic + boot-loop). FSPI/SPI2 je izabran i
+  zato sto su GPIO 11/12 njegovi nativni pinovi (IOMUX, brzi put).
+- Nema BLK pin (backlight je interno na VCC) - zato nema TFT_BL flag
+  i nema PWM dimovanja bez hardverske modifikacije.
+- SPI na 40 MHz dok je breadboard; 80 MHz tek na lemljenoj verziji.
+
+
+-------------------------------------------------------------------------------
+5. FIRMWARE - MREZA I OTPORNOST NA GRESKE
+-------------------------------------------------------------------------------
+
+WiFi:
+- Pri svakom pokusaju se prvo uradi scan i ispisu vidljive mreze na serial
+  - neprocenjivo za dijagnostiku ("mreza se uopste ne vidi" vs "pogresna
+  lozinka" se odmah razlikuju po status kodu).
+- Pokusaj traje do 15 s, pa se ponavlja iz loop()-a dok ne uspe.
+
+MQTT:
+- Reconnect na 2 s iz loop()-a, neblokirajuce.
+- LWT "offline" + retained "online" na spotify/remote/status.
+- setBufferSize(4096): PubSubClient default je 256 B. Nowplaying poruka to
+  premasuje vec sa duzim naslovom, a JSON spiska plejlisti i strana liste
+  pesama zahtevaju jos vise - premala poruka bi bila TIHO odbacena i
+  displej bi zauvek cutao. 4 KB pokriva sve v1.1 poruke sa rezervom.
+- Pretplate: pc/status, nowplaying, cover, playlists, tracks, card/learn,
+  card/result - kljucne su retained, pa kompletno stanje (ukljucujuci
+  spisak plejlisti) stize odmah po povezivanju.
+
+LED (WS2812) - brza signalizacija i kad se ne gleda ekran:
+- prigusena zelena = sve OK; zuto treperenje = PC ceka zvucnik;
+  crvena = nema veze; ljubicasta = kacenje na broker.
+- Bljesak u boji po svakoj komandi (narandzasto=prev, plavo=playpause,
+  zeleno=next, roze=mute) - potvrda da je komanda zaista poslata.
+- RFID: zeleni bljesak za poznatu karticu, crveni za nepoznatu.
+
+Zasticeni cover fetch (lekcija iz stvarnog kvara):
+Kada firewall na PC-u tiho baca pakete (drop, ne reject), TCP connect na
+ESP32 visi do isteka timeout-a. Prva verzija je pokusavala fetch na 3 s
+sa dugackim timeout-ima - loop() je bio skoro non-stop blokiran i tasteri
+su delovali mrtvo. Resenje, tri sloja:
+1. setConnectTimeout(1000) + setTimeout(3000): nijedan pokusaj ne moze da
+   blokira duze od ~1 s pri uspostavljanju veze.
+2. Backoff: posle 3 neuspela pokusaja pauza 60 s. Novi track id resetuje
+   brojac (nova pesma = novi pokusaj odmah).
+3. tickInputs() (tasteri + mqtt.loop) se poziva I UNUTAR petlje koja cita
+   HTTP stream - klik ne moze da se izgubi cak ni dok slika stize.
+
+
+-------------------------------------------------------------------------------
+6. COVER ART - CEO CEVOVOD (PIPELINE)
+-------------------------------------------------------------------------------
+
+Nacelo: ESP32 NE dekodira JPEG. Dekodiranje + skaliranje + konverzija u
+format displeja radi PC, a ESP32 dobija gotov binarni framebuffer koji
+samo prelije na ekran. Razlozi:
+- JPEG dekodiranje na ESP32 je sporo (stotine ms), trosi RAM i komplikuje
+  firmware; na PC-u je Pillow-u to <10 ms.
+- RGB565 240x240 = tacno 115200 B - staje u PSRAM (2 MB) i moze da se
+  posalje displeju jednim pushImage pozivom.
+
+Tok, korak po korak:
+1. Server na promenu pesme uzme album art URL iz current_playback
+   odgovora. Spotify nudi 640/300/64 px; bira se najmanja >= 240 (tj. 300)
+   - dovoljna za displej, manje skidanje, brze skaliranje.
+2. Pillow: JPEG -> RGB -> resize 240x240 -> RGB565 big-endian bajtovi.
+3. Slika se drzi u memoriji (thread-safe, pod lock-om) i servira na
+   http://PC:8765/cover (ThreadingHTTPServer u pozadinskoj niti).
+4. TEK KAD je slika spremna, server objavi verziju (track id) na
+   spotify/cover (retained). Redosled je bitan: da ESP32 nikad ne povuce
+   staru sliku misleci da je nova.
+5. ESP32 na promenu verzije uradi jedan HTTP GET, slije 115200 B u PSRAM
+   bafer i pozove pushImage. Verzija se pamti, pa se ista slika nikad ne
+   skida dvaput.
+
+Zasto HTTP za sliku a MQTT za sve ostalo? MQTT poruke idu kroz broker i
+PubSubClient bafer (max ~64 KB, a i to bi pojelo RAM); HTTP GET je
+direktan, streaming (cita se u komadima kako stize), i telo od 115 KB mu
+je trivijalno. Kombinacija "MQTT za signal, HTTP za payload" je uobicajen
+IoT obrazac.
+
+Firewall napomena: Windows Firewall mora da propusti inbound TCP 8765
+(python kao NSSM servis nikad ne dobije interaktivni popup za dozvolu):
+  netsh advfirewall firewall add rule name="Spotify Cover Art (bridge.py)"
+        dir=in action=allow protocol=TCP localport=8765
+
+Format piksela - istorija dva baga (za buduce generacije):
+- RGB565 = 5 bita crvene, 6 zelene, 5 plave u 16 bita. PC salje bajtove
+  big-endian (visi bajt prvi).
+- Bug 1: setSwapBytes(true) na TFT_eSPI je pravio DUPLU zamenu bajtova na
+  ESP32-S3 putanji -> "psihodelicne" boje uz ocuvane konture. Resenje:
+  setSwapBytes(false) - S3 putanja vec salje bajtove u redosledu big-endian.
+- Bug 2: posle toga su crvena i plava bile zamenjene (braon -> plavo).
+  To nije bio format podataka nego panel: GMT020 je BGR -> resenje je
+  TFT_RGB_ORDER=TFT_BGR (ispravlja i UI boje, ne samo cover).
+- Dijagnostika koja je razmrsila klupko (metodologija vredi zapamtiti):
+  (a) PC strana proverena dekodiranjem serviranih bajtova nazad u PNG -
+      slika savrsena => podaci dobri;
+  (b) dupli fetch + poredjenje bafera na ESP32 - 0 razlika => prenos dobar;
+  (c) gradijent generisan lokalno na ESP32 - gladak => SPI dobar;
+  => jedino preostalo: interpretacija bajtova pri crtanju. Bingo.
+
+
+-------------------------------------------------------------------------------
+7. PC SERVER (app.py + bridge.py modul) - DETALJI
+-------------------------------------------------------------------------------
+
+Struktura od v1.1: app.py je JEDAN proces koji drzi:
+- FastAPI + uvicorn: REST API (/api/...) + servira React dashboard build
+  (dashboard/dist) na portu 8080;
+- MQTT klijent u pozadinskoj niti (paho, loop_start);
+- poll petlju (nowplaying, cover, brojanje slusanja, learn timeout);
+- deljeno stanje pod lock-om (tekuca pesma, learn mode, plejliste).
+bridge.py je modul: klasa SpotifyController (sve Spotify API operacije)
++ cover pipeline. Cist Python, bez OS-specificnih zavisnosti - radi isto
+na Windows-u i Linux-u (planirana migracija).
+
+Komande (on_message):
+- playpause: pametan toggle. Ako nista ne svira, prvo transfer_playback
+  (device_id, force_play=True) + kratak sleep pa start_playback - jer se
+  librespot posle boot-a digne kao NEAKTIVAN uredjaj i obican play bi pao.
+  Ovo je programski ekvivalent rucnog biranja uredjaja na telefonu.
+- next/prev: direktno na API.
+- volume:+N / volume:-N: delta se primenjuje na KESIRANI volume (osvezava
+  se pri svakom poll-u), pa je potreban samo jedan API poziv po komandi.
+  Kes moze nakratko da odstupi ako neko menja volume sa telefona, ali ga
+  prvi sledeci poll ispravi - svesna zamena tacnosti za brzinu.
+- mute: toggle sa pamcenjem. Pre mute-a se procita STVARNI volume (ne
+  kesirani) da toggle bude pouzdan; unmute vraca zapamceno (default 50%).
+- cmd/playlist: pusti plejlistu u rezimu koji joj je dodeljen (tacka 9).
+- cmd/tracks: vrati jednu stranu imena pesama (kesirano, TTL 5 min).
+- cmd/track: pusti pesmu na poziciji N u kontekstu plejliste (shuffle se
+  prethodno iskljuci da pozicija bude deterministicka).
+- card/scanned: u learn mode-u upari UID sa izabranom plejlistom; inace
+  pusti plejlistu vezanu za karticu i javi "ok"/"unknown".
+
+Now-playing objavljivac (poll petlja):
+- Poll na 5 s (Spotify rate limit je blag, 5 s je bezbedno i dovoljno
+  sveze za displej).
+- Event mehanizam (threading.Event): posle svake komande petlja se budi
+  ODMAH (+0.7 s da API stigne da azurira stanje) - korisnik pritisne NEXT
+  i displej se promeni za ~1 s umesto do 5 s.
+- Objavljuje se samo kad se payload PROMENI (retained na brokeru cuva
+  poslednje stanje) - nema spama po mrezi.
+- Naslov/izvodjac se provlace kroz ASCII fold (unicodedata NFKD +
+  poseban slucaj dj/DJ) jer TFT_eSPI fontovi ne znaju UTF-8 - "Djordje"
+  umesto krsa na ekranu. Iz istog razloga se \n u poljima menja razmakom
+  (\n je separator protokola).
+
+Autorizacija: SpotifyOAuth sa kesiranim tokenom (.cache). Prva
+autorizacija se radi jednom rucno (auth_setup.py, otvara pregledac);
+posle toga server radi bez interakcije (bitno - vrti se kao servis).
+
+Servisi (NSSM): librespot (kroz wrapper koji ceka zvucnik i javlja
+waiting/ready), Mosquitto, SpotifyBridge (sada pokrece app.py, NE
+bridge.py). Mosquitto config u C:\mosquitto-config\ jer razmak u
+"Program Files" tiho obara servis.
+
+
+-------------------------------------------------------------------------------
+8. MENI PLEJLISTI I LISTA PESAMA (v1.1)
+-------------------------------------------------------------------------------
+
+Meni plejlisti:
+- Klik na MENU otvara meni sa spiskom plejlisti (stize retained sa
+  spotify/playlists, pa je dostupan i bez zive veze sa serverom).
+- Enkoder pomera kurzor, klik na osovinu (ili PLAY) potvrdjuje -> ESP32
+  posalje URI na spotify/cmd/playlist i server pusti plejlistu u njenom
+  rezimu.
+- Spisak uredjuje dashboard; svaka izmena se odmah objavi retained, pa
+  se meni na uredjaju azurira bez restarta.
+
+Lista pesama (dvoklik na MENU dok je meni otvoren):
+- Otvara listu pesama trenutno oznacene plejliste. ESP32 trazi stranu
+  ("uri|offset" na cmd/tracks), server vrati 8 imena + ukupan broj.
+- Kurzor se pomera enkoderom; prelazak preko ivice strane trazi sledecu/
+  prethodnu stranu. Odgovor za pogresnu (zastarelu) stranu se ignorise -
+  filter "offset != ocekivani" sprecava da spor odgovor pregazi noviju
+  stranu dok korisnik brzo skroluje.
+- Potvrda pesme salje "uri|index" na cmd/track; server pusti pesmu NA TOJ
+  POZICIJI u kontekstu plejliste (offset={"position": N}), pa next/prev
+  posle toga nastavljaju kroz plejlistu prirodno.
+- Imena pesama server skracuje na 48 znakova + ASCII fold, i kesira spisak
+  5 minuta (TTL) da skrolovanje ne pravi API poziv po strani.
+
+
+-------------------------------------------------------------------------------
+9. RFID KARTICE I REZIMI REPRODUKCIJE (v1.1)
+-------------------------------------------------------------------------------
+
+Hardver: RC522 citac na DELJENOM SPI sa displejem (SCK=12, MOSI=11,
+MISO=13), svoj CS (GPIO 44) i RST (GPIO 43). Displej radi na 40 MHz,
+RC522 na 4 MHz - svako u svojoj SPISettings transakciji, pa se ne
+sudaraju. GPIO 43/44 su UART0 pinovi prenamenjeni u GPIO (programiranje i
+log idu preko nativnog USB CDC, pa je UART0 slobodan); boot-log glitchevi
+na njima su za RC522 bezopasni. RC522 striktno 3.3V!
+
+Firmware:
+- Poll citaca na 200 ms (ne u svakom prolazu loop()-a - stedi SPI).
+- Ista kartica se ignorise 3 s (debounce - kartica ostavljena na citacu
+  ne okida ponovo). PICC_HaltA posle citanja.
+- UID se salje kao uppercase hex bez separatora na spotify/card/scanned.
+
+Server:
+- Normalan rezim: UID -> plejlista iz cards.json -> pusti je u njenom
+  rezimu; odgovor "ok"/"unknown" na card/result (LED + toast na displeju).
+- Learn mode (ukljucuje se sa dashboard-a, timeout 30 s): sledece
+  ocitavanje uparuje UID sa izabranom plejlistom i upisuje u cards.json.
+  Uredjaj o learn mode-u zna preko card/learn ("1"/"0").
+
+Rezimi reprodukcije (biraju se po kartici/plejlisti na dashboard-u):
+- "Po redu" (normal): pusti kontekst, EKSPLICITNO iskljuci shuffle -
+  inace bi nasledio shuffle stanje iz prethodne sesije i kartica bi se
+  ponasala nepredvidivo.
+- "Nasumicno" (shuffle): pusti kontekst pa ukljuci shuffle.
+- "Od najnovije" (reverse): Spotify API NEMA obrnutu reprodukciju, pa je
+  implementirana rucno: server povuce SVE pesme plejliste, sortira po
+  datumu dodavanja (added_at, API ga vraca uz svaku stavku), obrne i
+  pusti kao eksplicitan niz URI-ja (start_playback(uris=...), limit 250
+  - gornja granica API-ja za eksplicitan niz).
+  Za uredjivacke plejliste (This is..., Daily Mix) reverse NIJE moguc
+  (spisak pesama je nedostupan, vidi 13.2) - automatski pad na "po redu".
+
+
+-------------------------------------------------------------------------------
+10. DASHBOARD (REACT) - v1.1
+-------------------------------------------------------------------------------
+
+Frontend: React 18 + Vite, u pc-bridge/dashboard. "npm run build" pravi
+staticki build u dist/ koji servira FastAPI - u produkciji NEMA Node
+procesa, samo Python. U razvoju "npm run dev" sa Vite proxy-jem na :8080.
+
+Sekcije:
+- Now playing: tekuca pesma, izvodjac, stanje (poll /api/state).
+- Plejliste: nalepi Spotify link -> server izvuce URI, validira kroz API,
+  doda u playlists.json i odmah objavi novi spisak retained na MQTT ->
+  meni na uredjaju se azurira trenutno. Redosled na dashboard-u = redosled
+  u meniju. Prihvata i album i pojedinacnu pesmu, ne samo plejliste.
+- Kartice: learn mode dugme, dodela plejliste PADAJUCOM LISTOM vec
+  dodatih plejlisti (ili rucnim linkom), izbor rezima klikom (po redu /
+  nasumicno / od najnovije), brisanje.
+- Statistika: ukupni brojaci + top pesme / izvodjaci / zanrovi
+  (poll /api/stats na 15 s).
+
+Konfiguracija je tekstualna i prenosiva: playlists.json + cards.json -
+obican JSON, radi identicno posle migracije na Linux.
+
+
+-------------------------------------------------------------------------------
+11. STATISTIKA SLUSANJA (SQLite) - v1.1
+-------------------------------------------------------------------------------
+
+Baza: SQLite (stdlib sqlite3, bez ijedne zavisnosti), fajl
+pc-bridge/stats.db, WAL mode. Sav pristup bazi je izolovan u stats.py
+(klasa StatsDB) - ostatak koda ne zna nista o SQL-u, pa je zamena drugom
+bazom (npr. PostgreSQL) lokalna izmena jednog modula.
+
+Zasto SQLite a ne "prava" baza? Jedan korisnik, par upisa na sat -
+serverski DBMS bi bio ciste rezije. SQLite je jedan fajl uz aplikaciju
+(u skladu sa nacelom prenosivosti projekta), nula odrzavanja, a WAL mode
+resava konkurentni pristup iz poll niti i FastAPI handlera.
+
+Sema:
+- tracks(track_id, title, artists_json)   - katalog pesama
+- artists(artist_id, name, genres_json)   - katalog izvodjaca sa zanrovima
+- plays(id, track_id, ts)                 - jedan red po odslusanoj pesmi
+
+Brojanje slusanja (poll petlja):
+- Pesma se racuna kao odslusana tek posle 30 SEKUNDI reprodukcije - isti
+  prag koji Spotify koristi za zvanicno brojanje stream-ova. Preskakanje
+  kroz plejlistu tako ne naduvava statistiku.
+- Vreme se akumulira kroz poll cikluse (samo dok je playing), pa pauza
+  ne prekida brojanje pogresno.
+
+Zanrovi: Spotify zanr vezuje za IZVODJACA, ne za pesmu. Pri prvom susretu
+sa izvodjacem server povuce njegove zanrove i trajno kesira u artists
+tabeli - statistika po zanrovima posle toga ne kosta nijedan API poziv.
+
+Agregacija top-lista radi se u Python-u (Counter preko plays x tracks)
+umesto slozenog SQL-a preko JSON kolona - na ovom obimu podataka (hiljade
+redova) razlika u brzini je nemerljiva, a kod je citljiviji.
+
+
+-------------------------------------------------------------------------------
+12. KONFIGURACIJA I TAJNE
+-------------------------------------------------------------------------------
+
+- include/config.h (ESP32): WiFi, MQTT kredencijali, imena tema, cover
+  port. U .gitignore - tajne ne idu na GitHub.
+- pc-bridge/config.ini (PC): MQTT kredencijali, Spotify client id/secret,
+  ime uredjaja, teme, cover port, dashboard port. Takodje u .gitignore;
+  config.example.ini je sablon bez tajni.
+- pc-bridge/playlists.json + cards.json: sadrzaj menija i mapiranje
+  kartica - tekstualno, prenosivo, uredjuje se kroz dashboard.
+- pc-bridge/stats.db: SQLite statistika (u .gitignore, licni podaci).
+- platformio.ini: sva TFT_eSPI konfiguracija kroz build_flags (vidi
+  tacku 4), upload_port pinovan na COM8 jer auto-detekcija ume da izabere
+  Bluetooth COM port.
+
+Pin mapa i hardverska ogranicenja su u CLAUDE.md (GPIO33-37 zauzima PSRAM,
+ADC2 se sudara sa WiFi, tasteri na RTC-capable pinovima za buduci deep
+sleep itd.).
+
+
+-------------------------------------------------------------------------------
+13. TESKO NAUCENE LEKCIJE v1.1 (PORED ONIH IZ TACKE 6)
+-------------------------------------------------------------------------------
+
+13.1. spotipy /items endpoint - pesma pod kljucem "item"
+Nova verzija spotipy-ja presla je na novi Spotify endpoint za stavke
+plejlisti kod koga pesma NIJE pod kljucem "track" nego pod "item", a
+"fields" filter vraca prazne objekte. Simptom: reverse rezim je vracao
+0 pesama i za sopstvenu plejlistu. Resenje: citanje it.get("item") or
+it.get("track") (radi sa obe varijante) i izbacen fields parametar.
+Pouka: ne oslanjati se na nedokumentovane detalje odgovora eksternog API-ja.
+
+13.2. Uredjivacke plejliste vracaju 404
+Od kraja 2024. Spotify je dev-mode aplikacijama ukinuo API pristup
+metapodacima sopstvenih uredjivackih/algoritamskih plejlisti (This is...,
+Daily Mix...) - zahtev vraca 404 iako plejlista postoji i moze da se
+REPRODUKUJE preko konteksta. Resenje u dva koraka: pri dodavanju takve
+plejliste server vrati 422, dashboard tada trazi da se ime unese rucno i
+doda je bez validacije; reprodukcija ide preko konteksta (radi), a reverse
+za njih automatski pada na "po redu" (spisak pesama je nedostupan).
+
+13.3. Evenutalna konzistentnost volume-a (spori mute indikator)
+Spotify API jos par sekundi POSLE promene volume-a vraca staru vrednost.
+Server koji toj vrednosti slepo veruje pregazi sopstvenu tacniju
+informaciju - mute ikona se pojavljivala tek posle vise sekundi. Resenje
+sa obe strane: ESP32 na klik ODMAH optimisticki prikaze mute ikonu, a
+server 3 sekunde posle sopstvene promene volume-a ignorise volume iz API
+odgovora i veruje lokalno poznatoj vrednosti (_volume_hold_until prozor).
+Isti obrazac (optimisticki prikaz + kasnije usaglasavanje sa izvorom
+istine) vec koristi volume bar kod enkodera.
+
+
+-------------------------------------------------------------------------------
+14. STA JE SVESNO OSTAVLJENO ZA V2
+-------------------------------------------------------------------------------
+
+- Napajanje: LiPo/18650 + solarno (CN3065) + LDO, MAX17048 fuel gauge.
+- Deep sleep (~20 uA) sa budjenjem na tastere (GPIO 4-6 su RTC-capable).
+- Resistor ladder tasteri za plejliste (GPIO14 - proveriti ADC2/WiFi
+  konflikt!), auto-brightness (LDR/BH1750 - trenutni displej ionako nema
+  kontrolu pozadinskog svetla), buzzer/vibracija.
+- NFC PN532 je IZBACEN iz plana - zamenjen RFID RC522 vec u v1.1.
+- Progress bar pesme (Spotify daje progress_ms - lako se doda u protokol
+  kao peta linija nowplaying poruke ako zatreba).
+
+===============================================================================
